@@ -984,6 +984,7 @@ function hqText(s) {
   if (h.state === "running") return `高精度版 ${h.pct || 0}%`;
   if (h.state === "queued") return "高精度版: 順番待ち";
   if (h.state === "failed") return "高精度版: 失敗(⋯から作り直せます)";
+  if (h.state === "held") return "高精度版: 止めています(⋯から作れます)";
   return state.onAc === false ? "高精度版: 電源につなぐと作成" : "高精度版: 順番待ち";
 }
 
@@ -1013,7 +1014,8 @@ function recordingRow(s, nested) {
   el.dataset.dirname = s.dirname;
   const active = state.recording && state.current?.dirname === s.dirname;
   const sub = recSub(s);
-  const canHq = !active && s.meta.ended_at && ["waiting", "failed"].includes(s.hq_state?.state);
+  const canHq = !active && s.meta.ended_at && ["waiting", "failed", "held"].includes(s.hq_state?.state);
+  const canStop = !active && s.meta.ended_at && ["running", "queued", "waiting"].includes(s.hq_state?.state);
   el.innerHTML =
     `<button class="rec-open"><span class="rec-name">${nested === true ? "▶ 録音を開く" : escapeHtml(s.meta.title)}` +
     (s.meta.test ? ' <span class="tag">試し録り</span>' : "") +
@@ -1025,6 +1027,7 @@ function recordingRow(s, nested) {
       (s.summary ? `<a download href="${url}/summary.txt" title="日本語要約をダウンロード">日本語要約をダウンロード</a>` : "") +
       `<a download href="${url}/article.zip" title="記事用(文字起こし+写真)をダウンロード">記事用データをダウンロード</a>`) +
     (canHq ? '<button class="m-hq">高精度版を今すぐ作る</button>' : "") +
+    (canStop ? '<button class="m-hqstop">高精度版を止める</button>' : "") +
     (active ? "" : '<button class="m-del">ゴミ箱に移動</button>') + "</div></details>";
   const menu = el.querySelector(".row-menu");
   menu.querySelector(".menu").addEventListener("click", () => { menu.open = false; });
@@ -1034,6 +1037,13 @@ function recordingRow(s, nested) {
     const r = await fetch(`${url}/hq`, { method: "POST" });
     if (!r.ok) { alert((await r.json().catch(() => ({}))).error || "開始できませんでした"); return; }
     syncNote(state.onAc === false ? "高精度版を作っています。バッテリーを多く使います" : "高精度版を作っています", true);
+    loadSessions();
+  };
+  const st = el.querySelector(".m-hqstop");
+  if (st) st.onclick = async () => {
+    const r = await fetch(`${url}/hq/stop`, { method: "POST" });
+    if (!r.ok) { alert((await r.json().catch(() => ({}))).error || "止められませんでした"); return; }
+    syncNote("高精度版を止めました。「⋯」→「高精度版を今すぐ作る」でいつでも作れます", true);
     loadSessions();
   };
   const del = el.querySelector(".m-del");

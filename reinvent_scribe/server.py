@@ -555,7 +555,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
     # It keeps every core busy for a quarter of the talk's length, so it runs
     # by itself only on mains power; "今すぐ作る" runs it on battery too.
     hq = {"running": None, "pct": 0, "manual": set(), "failed": set(), "settling": set(),
-          "power": [-1e9, True]}
+          "power": [-1e9, True], "stop": None}
     hq_wake = threading.Event()
 
     class _Paused(Exception):
@@ -571,6 +571,9 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         return bool(s.meta.get("ended_at") and (s.dir / "audio.wav").exists()
                     and not (s.dir / "transcript_hq.md").exists())
 
+    def _held(s) -> bool:  # stopped by hand: only "今すぐ作る" starts it again
+        return bool(s.meta.get("hq_hold"))
+
     def _enqueue_hq(name: str, manual: bool = False) -> None:
         if manual:
             hq["manual"].add(name)
@@ -585,7 +588,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             hq_wake.clear()  # before looking, so a wake-up meanwhile is not lost
             if not state["hq_pending"] and _power_ok():
                 for s in store.all():  # oldest first, incl. ones a restart cut short
-                    if _hq_todo(s) and s.dir.name not in hq["failed"]:
+                    if _hq_todo(s) and s.dir.name not in hq["failed"] and not _held(s):
                         state["hq_pending"].append(s.dir.name)
             while True:
                 name = next((n for n in list(state["hq_pending"])
@@ -597,7 +600,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                     broadcast({"type": "hq_state"})
                     continue
                 s = next((x for x in store.all() if x.dir.name == name), None)
-                if s is None or not _hq_todo(s):
+                if s is None or not _hq_todo(s) or (_held(s) and name not in hq["manual"]):
                     state["hq_pending"].remove(name)
                     hq["manual"].discard(name)
                     continue
@@ -615,7 +618,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             if pct != hq["pct"]:
                 hq["pct"] = pct
                 broadcast({"type": "hq_progress", "dirname": name, "pct": pct})
-            if not manual and not _power_ok():
+            if hq["stop"] == name or (not manual and not _power_ok()):
                 raise _Paused
 
         done = False
@@ -639,7 +642,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             if name in state["hq_pending"]:
                 state["hq_pending"].remove(name)
             hq["manual"].discard(name)
-            hq.update(running=None, pct=0)
+            hq.update(running=None, pct=0, stop=None)
             broadcast({"type": "hq_done", "dirname": name})
         if not done:
             return
@@ -665,6 +668,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             return {"state": "queued"}
         if name in hq["failed"]:
             return {"state": "failed"}
+        if _held(s):
+            return {"state": "held"}
         return {"state": "waiting"}
 
     def _get_session(date: str, dirname: str):
@@ -721,7 +726,24 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         if not _hq_todo(session):
             return JSONResponse({"error": "この録音は高精度版を作れません(作成済みか録音中)"},
                                 status_code=409)
+        if _held(session):
+            session.update_meta(hq_hold=False)
         _enqueue_hq(session.dir.name, manual=True)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{date}/{dirname}/hq/stop")
+    def stop_hq(date: str, dirname: str):
+        session = _get_session(date, dirname)
+        if not _hq_todo(session):
+            return JSONResponse({"error": "高精度版は作成済みです"}, status_code=409)
+        name = session.dir.name
+        session.update_meta(hq_hold=True)
+        hq["manual"].discard(name)
+        if name in state["hq_pending"] and hq["running"] != name:
+            state["hq_pending"].remove(name)
+        if hq["running"] == name:
+            hq["stop"] = name  # the next progress tick ends it
+        broadcast({"type": "hq_state"})
         return {"ok": True}
 
     @app.delete("/api/sessions/{date}/{dirname}")

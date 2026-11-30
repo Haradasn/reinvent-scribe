@@ -66,3 +66,42 @@ def test_unplugging_pauses_an_automatic_run(tmp_path, monkeypatch):
         date, dirname = _rec(c)
         assert _until(lambda: _row(c, dirname)["hq_state"]["state"] == "waiting")
         assert not (tmp_path / date / dirname / "transcript_hq.md").exists()
+
+
+def test_stop_ends_run_and_holds_until_make_now(tmp_path):
+    import threading
+    started, release, runs = threading.Event(), threading.Event(), []
+
+    def transcribe(path, initial_prompt="", progress=None):
+        runs.append(1)
+        if len(runs) == 1:
+            started.set()
+            release.wait(5)
+            progress(0.5)  # the stop takes effect here
+        return [(0.0, "hello")]
+
+    with _app(tmp_path, transcribe) as c:
+        date, name = _rec(c)
+        assert started.wait(5)
+        assert c.post(f"/api/sessions/{date}/{name}/hq/stop").json() == {"ok": True}
+        release.set()
+        assert _until(lambda: _row(c, name)["hq_state"]["state"] == "held")
+        time.sleep(0.3)
+        assert len(runs) == 1 and not _row(c, name)["hq"]  # not restarted on mains power
+        assert c.post(f"/api/sessions/{date}/{name}/hq").json() == {"ok": True}
+        assert _until(lambda: _row(c, name)["hq"])
+        assert len(runs) == 2
+
+
+def test_held_stays_held_after_restart(tmp_path):
+    def transcribe(path, initial_prompt="", progress=None):
+        return [(0.0, "hello")]
+
+    with _app(tmp_path, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))) as c:
+        date, name = _rec(c)
+        assert _until(lambda: _row(c, name)["hq_state"]["state"] == "failed")
+        c.post(f"/api/sessions/{date}/{name}/hq/stop")
+    calls = []
+    with _app(tmp_path, lambda *a, **k: calls.append(1) or [(0.0, "hi")]) as c:
+        time.sleep(0.5)
+        assert _row(c, name)["hq_state"]["state"] == "held" and not calls
