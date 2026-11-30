@@ -39,7 +39,7 @@ class FakeTranscriber:
         pass
 
 
-def fake_transcribe_file(wav_path, model_name="large-v3-turbo", initial_prompt=""):
+def fake_transcribe_file(wav_path, model_name="large-v3-turbo", initial_prompt="", progress=None):
     return [(0.0, "high quality text")]
 
 

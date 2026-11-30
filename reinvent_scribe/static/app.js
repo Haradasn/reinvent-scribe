@@ -30,6 +30,7 @@ async function refreshStatus() {
     const badge = $("summary-badge");
     badge.textContent = ai;
     badge.className = `badge ${s.llm_ok && !s.llm_error ? "online" : "offline"}`;
+    state.onAc = s.on_ac_power !== false;
     state.mailOk = s.mail_ok;
     state.webOk = s.web_ok;
     syncRecordingState(s);
@@ -132,7 +133,8 @@ function connectWS() {
     if (msg.type === "stt_fallback") { clearPartial(); addSummaryNote("通信が切れたため、ローカル字幕に切り替えました(復旧すると自動で戻ります)"); refreshStatus(); }
     if (msg.type === "stt_restored") { clearPartial(); addSummaryNote("オンライン字幕に戻りました"); refreshStatus(); }
     if (msg.type === "summary" && (!msg.dirname || msg.dirname === state.current?.dirname)) addSummary(msg.text);
-    if (msg.type === "hq_done") loadSessions();
+    if (msg.type === "hq_done" || msg.type === "hq_state") loadSessions();
+    if (msg.type === "hq_progress") showHqProgress(msg.dirname, msg.pct);
   };
   ws.onclose = () => setTimeout(connectWS, 2000);
 }
@@ -593,7 +595,9 @@ async function stopRecording() {
   $("rec-title").textContent = stoppedTitle();
   const note = document.createElement("div");
   note.className = "captions-empty";
-  note.textContent = "停止しました。高精度文字起こしをバックグラウンドで実行中 — 完了すると一覧に HQ✓ が付きます";
+  note.textContent = state.onAc === false
+    ? "停止しました。高精度版は電源につなぐと作ります(バッテリーで今すぐ作るには、一覧の「⋯」から)"
+    : "停止しました。高精度版をバックグラウンドで作ります(進み具合は一覧に出ます)";
   $("captions").appendChild(note);
   loadSessions();
   refreshSchedule();
@@ -973,6 +977,34 @@ $("btn-week").addEventListener("click", () => {
 });
 $("btn-unscheduled").addEventListener("click", () => openUnscheduled());
 
+// What the list says about a recording's high-quality transcript
+function hqText(s) {
+  const h = s.hq_state || { state: s.hq ? "done" : "waiting" };
+  if (h.state === "done") return "";
+  if (h.state === "running") return `高精度版 ${h.pct || 0}%`;
+  if (h.state === "queued") return "高精度版: 順番待ち";
+  if (h.state === "failed") return "高精度版: 失敗(⋯から作り直せます)";
+  return state.onAc === false ? "高精度版: 電源につなぐと作成" : "高精度版: 順番待ち";
+}
+
+function recSub(s) {
+  const active = state.recording && state.current?.dirname === s.dirname;
+  const status = active ? "録音中" : !s.meta.ended_at ? "中断" : hqText(s);
+  const len = s.meta.ended_at
+    ? Math.max(1, Math.round((new Date(s.meta.ended_at) - new Date(s.meta.started_at)) / 60000)) : null;
+  return [s.meta.started_at.slice(11, 16), len && `${len}分`, s.photos && `写真${s.photos}枚`, status]
+    .filter(Boolean).join(" · ");
+}
+
+// Progress arrives often: rewrite the one line instead of the whole list
+function showHqProgress(dirname, pct) {
+  const s = cal.recs.find((x) => x.dirname === dirname);
+  if (!s) return;
+  s.hq_state = { state: "running", pct };
+  for (const el of dayBox.querySelectorAll(".rec-row"))
+    if (el.dataset.dirname === dirname) el.querySelector(".rec-sub").textContent = recSub(s);
+}
+
 function recordingRow(s, nested) {
   const day = s.meta.started_at.slice(0, 10);
   const url = `/api/sessions/${day}/${encodeURIComponent(s.dirname)}`;
@@ -980,11 +1012,8 @@ function recordingRow(s, nested) {
   el.className = `rec-row${nested === true ? " nested" : ""}`;
   el.dataset.dirname = s.dirname;
   const active = state.recording && state.current?.dirname === s.dirname;
-  const status = active ? "録音中" : !s.meta.ended_at ? "中断" : s.hq ? "" : "高精度版を作成中…";
-  const len = s.meta.ended_at
-    ? Math.max(1, Math.round((new Date(s.meta.ended_at) - new Date(s.meta.started_at)) / 60000)) : null;
-  const sub = [s.meta.started_at.slice(11, 16), len && `${len}分`, s.photos && `写真${s.photos}枚`, status]
-    .filter(Boolean).join(" · ");
+  const sub = recSub(s);
+  const canHq = !active && s.meta.ended_at && ["waiting", "failed"].includes(s.hq_state?.state);
   el.innerHTML =
     `<button class="rec-open"><span class="rec-name">${nested === true ? "▶ 録音を開く" : escapeHtml(s.meta.title)}` +
     (s.meta.test ? ' <span class="tag">試し録り</span>' : "") +
@@ -995,10 +1024,18 @@ function recordingRow(s, nested) {
       `<a download href="${url}/transcript.txt" title="文字起こしをダウンロード">文字起こしをダウンロード</a>` +
       (s.summary ? `<a download href="${url}/summary.txt" title="日本語要約をダウンロード">日本語要約をダウンロード</a>` : "") +
       `<a download href="${url}/article.zip" title="記事用(文字起こし+写真)をダウンロード">記事用データをダウンロード</a>`) +
+    (canHq ? '<button class="m-hq">高精度版を今すぐ作る</button>' : "") +
     (active ? "" : '<button class="m-del">ゴミ箱に移動</button>') + "</div></details>";
   const menu = el.querySelector(".row-menu");
   menu.querySelector(".menu").addEventListener("click", () => { menu.open = false; });
   el.querySelector(".rec-open").onclick = () => { openSession(day, s.dirname); };
+  const mk = el.querySelector(".m-hq");
+  if (mk) mk.onclick = async () => {
+    const r = await fetch(`${url}/hq`, { method: "POST" });
+    if (!r.ok) { alert((await r.json().catch(() => ({}))).error || "開始できませんでした"); return; }
+    syncNote(state.onAc === false ? "高精度版を作っています。バッテリーを多く使います" : "高精度版を作っています", true);
+    loadSessions();
+  };
   const del = el.querySelector(".m-del");
   if (del) del.onclick = async () => {
     const r = await fetch(url, { method: "DELETE" });
