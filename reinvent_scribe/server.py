@@ -164,6 +164,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
     @asynccontextmanager
     async def lifespan(app):
         loop_holder["loop"] = asyncio.get_running_loop()
+        threading.Thread(target=_resume_hq, daemon=True).start()
         yield
 
     app = FastAPI(lifespan=lifespan)
@@ -538,35 +539,50 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                         rec.summarizer.current, encoding="utf-8")
             except Exception:
                 log.exception("summary persistence failed")
-            try:
-                segs = transcribe_file_fn(rec.session.dir / "audio.wav",
-                                          initial_prompt=glossary_prompt())
-                meta = rec.session.meta
-                lines = [f"# [{meta['id']}] {meta['title']} (high quality)", ""]
-                from .store import _fmt_ts
-                lines += [f"[{_fmt_ts(ts)}] {text}" for ts, text in segs]
-                (rec.session.dir / "transcript_hq.md").write_text(
-                    "\n".join(lines), encoding="utf-8")
-            except Exception:
-                log.exception("HQ transcription failed")
-            finally:
-                state["hq_pending"].remove(rec.session.dir.name)
-                broadcast({"type": "hq_done", "dirname": rec.session.dir.name})
-            # the rolling summary drops early topics over a long talk: redo it
-            # from the whole (HQ) transcript; offline keeps the rolling one
-            try:
-                if report_llm.available():
-                    whole = summarize_whole(rec.session, report_llm,
-                                            photos.slide_text(rec.session))
-                    if whole and rec.session.dir.exists():
-                        (rec.session.dir / "summary.md").write_text(whole, encoding="utf-8")
-                        broadcast({"type": "summary", "final": True, "text": whole,
-                                   "dirname": rec.session.dir.name})
-            except Exception:
-                log.exception("whole summary failed")
+            _make_hq(rec.session)
 
         threading.Thread(target=_hq, daemon=True).start()
         return {"dirname": rec.session.dir.name}
+
+    def _make_hq(session) -> None:
+        """HQ transcript, then the whole-talk summary. Caller put it in hq_pending."""
+        name = session.dir.name
+        try:
+            if session.dir.exists():
+                segs = transcribe_file_fn(session.dir / "audio.wav",
+                                          initial_prompt=glossary_prompt())
+                meta = session.meta
+                lines = [f"# [{meta['id']}] {meta['title']} (high quality)", ""]
+                from .store import _fmt_ts
+                lines += [f"[{_fmt_ts(ts)}] {text}" for ts, text in segs]
+                (session.dir / "transcript_hq.md").write_text(
+                    "\n".join(lines), encoding="utf-8")
+        except Exception:
+            log.exception("HQ transcription failed")
+        finally:
+            state["hq_pending"].remove(name)
+            broadcast({"type": "hq_done", "dirname": name})
+        # the rolling summary drops early topics over a long talk: redo it
+        # from the whole (HQ) transcript; offline keeps the rolling one
+        try:
+            if report_llm.available() and session.dir.exists():
+                whole = summarize_whole(session, report_llm, photos.slide_text(session))
+                if whole and session.dir.exists():
+                    (session.dir / "summary.md").write_text(whole, encoding="utf-8")
+                    broadcast({"type": "summary", "final": True, "text": whole,
+                               "dirname": name})
+        except Exception:
+            log.exception("whole summary failed")
+
+    def _resume_hq() -> None:
+        """A restart drops HQ jobs in flight: redo stopped recordings that lack one."""
+        todo = [s for s in store.all()
+                if s.meta.get("ended_at") and (s.dir / "audio.wav").exists()
+                and not (s.dir / "transcript_hq.md").exists()
+                and s.dir.name not in state["hq_pending"]]
+        state["hq_pending"].extend(s.dir.name for s in todo)
+        for s in todo:  # one at a time: live captions share the CPU
+            _make_hq(s)
 
     def _get_session(date: str, dirname: str):
         _check_date(date)
