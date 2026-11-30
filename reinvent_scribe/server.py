@@ -219,7 +219,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                                     status_code=422)
             session = store.create(session_id, title, body.memo, extra=extra)
             wav = WavWriter(session.dir / "audio.wav")
-            summarizer = RollingSummarizer(llm, settings.summary_interval_sec)
+            # a cumulative summary takes longer than a caption: use the long timeout
+            summarizer = RollingSummarizer(report_llm, settings.summary_interval_sec)
 
             # Per-segment Japanese translation: a single worker keeps order
             # and its failures never touch captions or recording.
