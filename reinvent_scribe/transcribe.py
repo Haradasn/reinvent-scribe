@@ -168,13 +168,23 @@ class Transcriber:
 
 
 def transcribe_file(wav_path: Path, model_name: str = "large-v3-turbo",
-                    initial_prompt: str = "") -> list[tuple[float, str]]:
-    """Second-pass high-quality transcription of a saved WAV."""
+                    initial_prompt: str = "", progress=None) -> list[tuple[float, str]]:
+    """Second-pass high-quality transcription of a saved WAV.
+
+    progress(fraction) is called as it goes; it may raise to stop the work."""
     model = _load_model(model_name)
     kwargs = dict(language="en", vad_filter=True, condition_on_previous_text=False,
                   vad_parameters=dict(threshold=0.25, min_silence_duration_ms=2000,
                                       speech_pad_ms=600))
     if initial_prompt:
         kwargs["initial_prompt"] = initial_prompt
-    segments, _ = model.transcribe(level_audio(_read_wav(Path(wav_path))), **kwargs)
-    return [(seg.start, seg.text.strip()) for seg in segments if seg.text.strip()]
+    audio = level_audio(_read_wav(Path(wav_path)))
+    total = max(len(audio) / 16000, 1.0)
+    segments, _ = model.transcribe(audio, **kwargs)
+    out = []
+    for seg in segments:
+        if seg.text.strip():
+            out.append((seg.start, seg.text.strip()))
+        if progress:
+            progress(min(seg.end / total, 1.0))
+    return out

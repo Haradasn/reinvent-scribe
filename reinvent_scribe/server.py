@@ -27,7 +27,7 @@ from .photos import MAX_BYTES, PhotoStore, read_photo, span, suggest
 from .schedule import (item_key, load_details, load_schedule, save_details,
                        save_schedule)
 from .llm import LLMClient, transcript_chat
-from . import setup
+from . import power, setup
 from .store import SessionStore
 from .summarize import RollingSummarizer, build_daily_report, build_slack_post, summarize_whole
 from .transcribe import Transcriber, load_glossary, load_keyterms, transcribe_file
@@ -129,6 +129,9 @@ def _check_date(date: str) -> None:
         raise HTTPException(status_code=422, detail="invalid date")
 
 
+POWER_CHECK_SEC = 20  # pmset is cheap, but not per caption
+
+
 def create_app(settings: Settings | None = None, mic_factory=MicStream,
                transcriber_factory=Transcriber,
                transcribe_file_fn=transcribe_file, llm: LLMClient | None = None,
@@ -164,7 +167,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
     @asynccontextmanager
     async def lifespan(app):
         loop_holder["loop"] = asyncio.get_running_loop()
-        threading.Thread(target=_resume_hq, daemon=True).start()
+        threading.Thread(target=_hq_worker, daemon=True).start()
         yield
 
     app = FastAPI(lifespan=lifespan)
@@ -523,7 +526,10 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             rec.jp_queue.put(None)  # drained in the background
         _step("wav", rec.wav.close)
         rec.session.finalize()
-        state["hq_pending"].append(rec.session.dir.name)
+        # listed at once so the screen says what comes next; the worker leaves
+        # it alone until the last translation and summary are saved
+        hq["settling"].add(rec.session.dir.name)
+        _enqueue_hq(rec.session.dir.name)
 
         def _hq():
             # translating and summarizing wait on the network: never delay stop
@@ -539,29 +545,104 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                         rec.summarizer.current, encoding="utf-8")
             except Exception:
                 log.exception("summary persistence failed")
-            _make_hq(rec.session)
+            hq["settling"].discard(rec.session.dir.name)
+            hq_wake.set()
 
         threading.Thread(target=_hq, daemon=True).start()
         return {"dirname": rec.session.dir.name}
 
-    def _make_hq(session) -> None:
-        """HQ transcript, then the whole-talk summary. Caller put it in hq_pending."""
+    # ---------- high-quality transcription ----------
+    # It keeps every core busy for a quarter of the talk's length, so it runs
+    # by itself only on mains power; "今すぐ作る" runs it on battery too.
+    hq = {"running": None, "pct": 0, "manual": set(), "failed": set(), "settling": set(),
+          "power": [-1e9, True]}
+    hq_wake = threading.Event()
+
+    class _Paused(Exception):
+        pass
+
+    def _power_ok() -> bool:
+        now = time.monotonic()
+        if now - hq["power"][0] > POWER_CHECK_SEC:
+            hq["power"] = [now, power.on_ac_power()]
+        return hq["power"][1]
+
+    def _hq_todo(s) -> bool:
+        return bool(s.meta.get("ended_at") and (s.dir / "audio.wav").exists()
+                    and not (s.dir / "transcript_hq.md").exists())
+
+    def _enqueue_hq(name: str, manual: bool = False) -> None:
+        if manual:
+            hq["manual"].add(name)
+            hq["failed"].discard(name)
+        if name not in state["hq_pending"]:
+            state["hq_pending"].append(name)
+        broadcast({"type": "hq_state"})
+        hq_wake.set()
+
+    def _hq_worker() -> None:
+        while True:
+            hq_wake.clear()  # before looking, so a wake-up meanwhile is not lost
+            if not state["hq_pending"] and _power_ok():
+                for s in store.all():  # oldest first, incl. ones a restart cut short
+                    if _hq_todo(s) and s.dir.name not in hq["failed"]:
+                        state["hq_pending"].append(s.dir.name)
+            while True:
+                name = next((n for n in list(state["hq_pending"])
+                             if n not in hq["settling"]), None)
+                if name is None:
+                    break
+                if name not in hq["manual"] and not _power_ok():
+                    state["hq_pending"].remove(name)  # waits for the power cable
+                    broadcast({"type": "hq_state"})
+                    continue
+                s = next((x for x in store.all() if x.dir.name == name), None)
+                if s is None or not _hq_todo(s):
+                    state["hq_pending"].remove(name)
+                    hq["manual"].discard(name)
+                    continue
+                _make_hq(s, manual=name in hq["manual"])
+            hq_wake.wait(10)
+
+    def _make_hq(session, manual: bool) -> None:
+        """HQ transcript, then the whole-talk summary. The name is in hq_pending."""
         name = session.dir.name
+        hq.update(running=name, pct=0)
+        broadcast({"type": "hq_state"})
+
+        def progress(frac: float) -> None:
+            pct = int(frac * 100)
+            if pct != hq["pct"]:
+                hq["pct"] = pct
+                broadcast({"type": "hq_progress", "dirname": name, "pct": pct})
+            if not manual and not _power_ok():
+                raise _Paused
+
+        done = False
         try:
+            segs = transcribe_file_fn(session.dir / "audio.wav",
+                                      initial_prompt=glossary_prompt(), progress=progress)
+            meta = session.meta
+            lines = [f"# [{meta['id']}] {meta['title']} (high quality)", ""]
+            from .store import _fmt_ts
+            lines += [f"[{_fmt_ts(ts)}] {text}" for ts, text in segs]
             if session.dir.exists():
-                segs = transcribe_file_fn(session.dir / "audio.wav",
-                                          initial_prompt=glossary_prompt())
-                meta = session.meta
-                lines = [f"# [{meta['id']}] {meta['title']} (high quality)", ""]
-                from .store import _fmt_ts
-                lines += [f"[{_fmt_ts(ts)}] {text}" for ts, text in segs]
                 (session.dir / "transcript_hq.md").write_text(
                     "\n".join(lines), encoding="utf-8")
+                done = True
+        except _Paused:
+            log.info("HQ paused on battery: %s", name)
         except Exception:
             log.exception("HQ transcription failed")
+            hq["failed"].add(name)
         finally:
-            state["hq_pending"].remove(name)
+            if name in state["hq_pending"]:
+                state["hq_pending"].remove(name)
+            hq["manual"].discard(name)
+            hq.update(running=None, pct=0)
             broadcast({"type": "hq_done", "dirname": name})
+        if not done:
+            return
         # the rolling summary drops early topics over a long talk: redo it
         # from the whole (HQ) transcript; offline keeps the rolling one
         try:
@@ -574,15 +655,17 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         except Exception:
             log.exception("whole summary failed")
 
-    def _resume_hq() -> None:
-        """A restart drops HQ jobs in flight: redo stopped recordings that lack one."""
-        todo = [s for s in store.all()
-                if s.meta.get("ended_at") and (s.dir / "audio.wav").exists()
-                and not (s.dir / "transcript_hq.md").exists()
-                and s.dir.name not in state["hq_pending"]]
-        state["hq_pending"].extend(s.dir.name for s in todo)
-        for s in todo:  # one at a time: live captions share the CPU
-            _make_hq(s)
+    def _hq_state(s) -> dict:
+        name = s.dir.name
+        if (s.dir / "transcript_hq.md").exists():
+            return {"state": "done"}
+        if hq["running"] == name:
+            return {"state": "running", "pct": hq["pct"]}
+        if name in state["hq_pending"]:
+            return {"state": "queued"}
+        if name in hq["failed"]:
+            return {"state": "failed"}
+        return {"state": "waiting"}
 
     def _get_session(date: str, dirname: str):
         _check_date(date)
@@ -632,6 +715,15 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         session.update_memo(body.memo)
         return {"ok": True}
 
+    @app.post("/api/sessions/{date}/{dirname}/hq")
+    def make_hq_now(date: str, dirname: str):
+        session = _get_session(date, dirname)
+        if not _hq_todo(session):
+            return JSONResponse({"error": "この録音は高精度版を作れません(作成済みか録音中)"},
+                                status_code=409)
+        _enqueue_hq(session.dir.name, manual=True)
+        return {"ok": True}
+
     @app.delete("/api/sessions/{date}/{dirname}")
     def delete_session(date: str, dirname: str):
         session = _get_session(date, dirname)
@@ -639,7 +731,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         if rec is not None and rec.session.dir == session.dir:
             return JSONResponse({"error": "録音中のセッションは削除できません"},
                                 status_code=409)
-        if session.dir.name in state["hq_pending"]:
+        if hq["running"] == session.dir.name:
             return JSONResponse({"error": "高精度版の作成が終わってから削除してください"},
                                 status_code=409)
         store.trash(session)
@@ -675,7 +767,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         return {"dirname": s.dir.name, "meta": s.meta,
                 "photos": len(photos.load(photos.folder(s))),
                 "summary": (s.dir / "summary.md").exists(),
-                "hq": (s.dir / "transcript_hq.md").exists()}
+                "hq": (s.dir / "transcript_hq.md").exists(), "hq_state": _hq_state(s)}
 
     @app.get("/api/sessions")
     def list_sessions(date: str):
@@ -934,7 +1026,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
     def resummarize(date: str, dirname: str):
         s = _get_session(date, dirname)
         rec: Recording | None = state["recording"]
-        if (rec is not None and rec.session.dir == s.dir) or s.dir.name in state["hq_pending"]:
+        if (rec is not None and rec.session.dir == s.dir) or hq["running"] == s.dir.name:
             return JSONResponse({"error": "録音の処理が終わってからお試しください。"}, status_code=409)
         out = summarize_whole(s, report_llm, photos.slide_text(s))
         if not out:
@@ -1086,7 +1178,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                 "llm_error": getattr(llm, "last_error", None),
                 "stt": None if rec is None else
                        "online" if rec.engine["streamer"] else "local",
-                "model": model, "hq_pending": list(state["hq_pending"])}
+                "model": model, "hq_pending": list(state["hq_pending"]),
+                "on_ac_power": _power_ok()}
 
     @app.get("/api/schedule")
     def schedule():
