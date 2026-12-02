@@ -320,3 +320,33 @@ def test_failed_streamer_is_closed_on_fallback(tmp_path):
         c.post("/api/sessions", json={"session_id": "SF2", "title": "t"})
         c.post("/api/sessions/stop")
     assert S.stopped
+
+
+def test_stop_ends_even_if_streamer_stop_hangs(tmp_path, monkeypatch):
+    # after the Mac sleeps mid-talk, a send on the dead socket can block forever
+    import threading
+    from reinvent_scribe import server
+    from tests.test_streaming import FakeStreamer
+    monkeypatch.setattr(server, "STOP_STEP_SEC", 0.3)
+    release = threading.Event()
+
+    class S(FakeStreamer):
+        cut = False
+
+        def stop(self):
+            release.wait(10)
+
+        def _cut(self):
+            S.cut = True
+            release.set()
+
+    app = create_app(settings=Settings(data_dir=tmp_path), mic_factory=FakeMic,
+                     transcriber_factory=FakeTranscriber,
+                     transcribe_file_fn=fake_transcribe_file, llm=FakeLLM(),
+                     model_name="small.en", streamer_factory=S)
+    with TestClient(app) as c:
+        c.post("/api/sessions", json={"session_id": "SH", "title": "t"})
+        assert c.post("/api/sessions/stop").status_code == 200
+        meta = list(tmp_path.glob("*/*/meta.json"))[0].read_text()
+    assert '"ended_at": null' not in meta
+    assert S.cut

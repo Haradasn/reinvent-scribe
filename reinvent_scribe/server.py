@@ -129,6 +129,7 @@ def _check_date(date: str) -> None:
         raise HTTPException(status_code=422, detail="invalid date")
 
 
+STOP_STEP_SEC = 15  # after a sleep a dead socket can block a stop step for good
 POWER_CHECK_SEC = 20  # pmset is cheap, but not per caption
 
 
@@ -167,6 +168,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
     @asynccontextmanager
     async def lifespan(app):
         loop_holder["loop"] = asyncio.get_running_loop()
+        _close_unfinished()
         threading.Thread(target=_hq_worker, daemon=True).start()
         yield
 
@@ -503,11 +505,23 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             rec.stopping.set()
         # Every step runs even if an earlier one fails, so the WAV is always
         # closed and the (billed) streaming connection is always released.
-        def _step(name, fn):
-            try:
-                fn()
-            except Exception:
-                log.exception("stop step failed: %s", name)
+        def _step(name, fn, part=None):
+            def run():
+                try:
+                    fn()
+                except Exception:
+                    log.exception("stop step failed: %s", name)
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            th.join(STOP_STEP_SEC)
+            if th.is_alive():  # give up on it so the recording still ends
+                log.warning("stop step stuck, skipped: %s", name)
+                cut = getattr(part, "_cut", None)
+                if cut is not None:
+                    try:
+                        cut()
+                    except Exception:
+                        pass
 
         if rec.paused:
             _step("pause time", lambda: _end_pause(rec))
@@ -517,15 +531,15 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         rec.worker.join(timeout=30)
         # engines first: their final segments still need translating
         if rec.engine["pending"] is not None:
-            _step("pending", rec.engine["pending"][0].stop)
+            _step("pending", rec.engine["pending"][0].stop, rec.engine["pending"][0])
         for name in ("transcriber", "streamer"):
             part = rec.engine[name]
             if part is not None:
-                _step(name, part.stop)
+                _step(name, part.stop, part)
         if rec.jp_worker is not None:
             rec.jp_queue.put(None)  # drained in the background
         _step("wav", rec.wav.close)
-        rec.session.finalize()
+        _step("finalize", rec.session.finalize)
         # listed at once so the screen says what comes next; the worker leaves
         # it alone until the last translation and summary are saved
         hq["settling"].add(rec.session.dir.name)
@@ -566,6 +580,23 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
         if now - hq["power"][0] > POWER_CHECK_SEC:
             hq["power"] = [now, power.on_ac_power()]
         return hq["power"][1]
+
+    def _close_unfinished() -> None:
+        """A recording cut short (crash, stuck stop) still has its audio: end it
+        where the audio ends so it lists normally and gets an HQ transcript."""
+        import wave
+        from datetime import datetime, timedelta
+        for s in store.all():
+            if s.meta.get("ended_at") or not (s.dir / "audio.wav").exists():
+                continue
+            try:
+                with wave.open(str(s.dir / "audio.wav")) as w:
+                    sec = w.getnframes() / w.getframerate()
+                start = datetime.fromisoformat(s.meta["started_at"])
+                s.finalize(start + timedelta(seconds=sec))
+                log.info("closed unfinished recording %s (%.0f min)", s.dir.name, sec / 60)
+            except Exception:
+                log.exception("could not close %s", s.dir.name)
 
     def _hq_todo(s) -> bool:
         return bool(s.meta.get("ended_at") and (s.dir / "audio.wav").exists()
