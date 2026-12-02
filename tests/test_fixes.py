@@ -350,3 +350,39 @@ def test_stop_ends_even_if_streamer_stop_hangs(tmp_path, monkeypatch):
         meta = list(tmp_path.glob("*/*/meta.json"))[0].read_text()
     assert '"ended_at": null' not in meta
     assert S.cut
+
+
+def test_slow_local_captions_skip_ahead_and_stop_drops_backlog(tmp_path, monkeypatch):
+    # on battery the local model can fall far behind: keep captions live and
+    # never keep transcribing an old recording after it stops
+    import threading
+    from reinvent_scribe import server
+    monkeypatch.setattr(server, "LOCAL_LAG_SEC", 1)
+    gate, fed = threading.Event(), []
+
+    class BurstMic(FakeMic):
+        def start(self):
+            for _ in range(40):  # 4 s of audio at once
+                self.on_frames(np.zeros(1600, dtype=np.int16))
+
+    class SlowT(FakeTranscriber):
+        def feed(self, pcm):
+            fed.append(len(pcm))
+            gate.wait(5)
+
+    monkeypatch.setattr(server.threading.Thread, "join",
+                        lambda self, timeout=None: None
+                        if self.name == "transcribe-worker" else _join(self, timeout))
+    app = create_app(settings=Settings(data_dir=tmp_path), mic_factory=BurstMic,
+                     transcriber_factory=SlowT, transcribe_file_fn=fake_transcribe_file,
+                     llm=FakeLLM(), model_name="x", streamer_factory=None)
+    with TestClient(app) as c:
+        c.post("/api/sessions", json={"session_id": "L", "title": "t"})
+        assert c.post("/api/sessions/stop").status_code == 200
+        gate.set()
+        time.sleep(0.3)
+    assert len(fed) == 1  # the rest was skipped, then dropped
+
+
+import threading as _threading
+_join = _threading.Thread.join

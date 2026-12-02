@@ -40,6 +40,7 @@ DETAILS_JSON = "sessions.details.json"  # next to the csv
 # personal terms (not in Git) come first, then the shared list
 GLOSSARY = [Path("glossary.mine.txt"), Path("glossary.txt")]
 RECONNECT_SEC = 10
+LOCAL_LAG_SEC = 60  # local captions further behind than this skip ahead (HQ redoes it)
 END_UTTERANCE = object()  # queue marker: finalize captions on pause
 
 
@@ -290,7 +291,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                 session.append_segment(ts, text)
                 summarizer.add(text)
                 broadcast({"type": "segment", "ts": ts, "text": text,
-                           "translating": jp_worker is not None})
+                           "translating": jp_worker is not None,
+                           "dirname": session.dir.name})
                 if jp_worker is not None:
                     recent.append(text)
                     jp_queue.put((ts, text, 0))
@@ -310,9 +312,11 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
 
             engine = {"transcriber": None, "streamer": None, "pending": None}
             # positions in the recorded audio, in samples
-            pos = {"fed": 0, "local_fed": 0, "local_from": 0.0}
+            pos = {"fed": 0, "local_fed": 0, "local_from": 0.0, "written": 0,
+                   "skipping": False}
             unconfirmed: deque = deque()  # (start, frames) not in captions yet
             stopping = threading.Event()
+            drop = threading.Event()
 
             def _local_transcriber():
                 if engine["transcriber"] is None:
@@ -325,7 +329,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                 base = {"sec": 0.0}
                 streamer = streamer_factory(
                     on_segment=lambda ts, t: on_segment(ts + base["sec"], t),
-                    on_partial=lambda t: broadcast({"type": "partial", "text": t}))
+                    on_partial=lambda t: broadcast({"type": "partial", "text": t,
+                                                 "dirname": session.dir.name}))
                 streamer.start()
                 return streamer, base
 
@@ -407,6 +412,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             def on_frames(frames: np.ndarray) -> None:
                 try:
                     wav.write(frames)
+                    pos["written"] += len(frames)
                     frame_queue.put(frames)
                 except Exception:
                     log.exception("frame handling failed")
@@ -422,6 +428,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                     frames = frame_queue.get()
                     if frames is None:
                         return
+                    if drop.is_set():  # stopped long ago: the HQ pass covers the rest
+                        continue
                     if frames is END_UTTERANCE:
                         try:
                             if engine["streamer"] is not None:
@@ -442,6 +450,16 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                             broadcast({"type": "stt_restored"})
                         pos["fed"] += len(frames)
                         if engine["streamer"] is None:
+                            behind = pos["written"] - pos["fed"]
+                            if behind > 16000 * LOCAL_LAG_SEC or (
+                                    pos["skipping"] and behind > 16000 * 5):
+                                if not pos["skipping"]:
+                                    pos["skipping"] = True
+                                    log.warning("local captions fell behind; skipping ahead")
+                                    broadcast({"type": "stt_skip",
+                                               "dirname": session.dir.name})
+                                continue
+                            pos["skipping"] = False
                             _feed_local(start, frames)
                             continue
                         unconfirmed.append((start, frames))
@@ -484,6 +502,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                             summarizer, frame_queue, worker)
             rec.jp_queue, rec.jp_worker = jp_queue, jp_worker
             rec.stopping = stopping
+            rec.drop = drop
             rec_ref.append(rec)
             state["recording"] = rec
             date = session.meta["started_at"][:10]
@@ -530,6 +549,9 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             _step("mic", rec.mic.stop)
         rec.frame_queue.put(None)
         rec.worker.join(timeout=30)
+        if rec.worker.is_alive():  # captions far behind: leave the rest to HQ
+            log.warning("caption backlog dropped at stop")
+            rec.drop.set()
         # engines first: their final segments still need translating
         if rec.engine["pending"] is not None:
             _step("pending", rec.engine["pending"][0].stop, rec.engine["pending"][0])
