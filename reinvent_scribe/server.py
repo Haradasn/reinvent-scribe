@@ -130,7 +130,8 @@ def _check_date(date: str) -> None:
 
 
 STOP_STEP_SEC = 15  # after a sleep a dead socket can block a stop step for good
-POWER_CHECK_SEC = 20  # pmset is cheap, but not per caption
+POWER_CHECK_SEC = 20
+SUMMARY_RETRY_SEC = 300  # a whole summary skipped offline is tried again this often  # pmset is cheap, but not per caption
 
 
 def create_app(settings: Settings | None = None, mic_factory=MicStream,
@@ -569,7 +570,7 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
     # It keeps every core busy for a quarter of the talk's length, so it runs
     # by itself only on mains power; "今すぐ作る" runs it on battery too.
     hq = {"running": None, "pct": 0, "manual": set(), "failed": set(), "settling": set(),
-          "power": [-1e9, True], "stop": None}
+          "power": [-1e9, True], "stop": None, "sum_tried": {}}
     hq_wake = threading.Event()
 
     class _Paused(Exception):
@@ -636,6 +637,8 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                     hq["manual"].discard(name)
                     continue
                 _make_hq(s, manual=name in hq["manual"])
+            if not state["hq_pending"]:
+                _retry_summaries()
             hq_wake.wait(10)
 
     def _make_hq(session, manual: bool) -> None:
@@ -675,10 +678,15 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
             hq["manual"].discard(name)
             hq.update(running=None, pct=0, stop=None)
             broadcast({"type": "hq_done", "dirname": name})
-        if not done:
-            return
+        if done:
+            _whole_summary(session)
+
+    def _whole_summary(session) -> None:
         # the rolling summary drops early topics over a long talk: redo it
-        # from the whole (HQ) transcript; offline keeps the rolling one
+        # from the whole (HQ) transcript; offline keeps the rolling one and
+        # the worker tries again once the network is back
+        name = session.dir.name
+        hq["sum_tried"][name] = time.monotonic()
         try:
             if report_llm.available() and session.dir.exists():
                 whole = summarize_whole(session, report_llm, photos.slide_text(session))
@@ -688,6 +696,20 @@ def create_app(settings: Settings | None = None, mic_factory=MicStream,
                                "dirname": name})
         except Exception:
             log.exception("whole summary failed")
+
+    def _needs_summary(s) -> bool:
+        h, sm = s.dir / "transcript_hq.md", s.dir / "summary.md"
+        return h.exists() and (not sm.exists() or sm.stat().st_mtime < h.stat().st_mtime)
+
+    def _retry_summaries() -> None:
+        if not report_llm.available():
+            return
+        for s in store.all():
+            last = hq["sum_tried"].get(s.dir.name)
+            if last is not None and time.monotonic() - last < SUMMARY_RETRY_SEC:
+                continue
+            if _needs_summary(s):
+                _whole_summary(s)
 
     def _hq_state(s) -> dict:
         name = s.dir.name
