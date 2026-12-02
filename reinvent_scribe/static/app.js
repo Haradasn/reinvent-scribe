@@ -980,7 +980,7 @@ $("btn-unscheduled").addEventListener("click", () => openUnscheduled());
 // What the list says about a recording's high-quality transcript
 function hqText(s) {
   const h = s.hq_state || { state: s.hq ? "done" : "waiting" };
-  if (h.state === "done") return "";
+  if (h.state === "done") return "高精度版あり";
   if (h.state === "running") return `高精度版 ${h.pct || 0}%`;
   if (h.state === "queued") return "高精度版: 順番待ち";
   if (h.state === "failed") return "高精度版: 失敗(⋯から作り直せます)";

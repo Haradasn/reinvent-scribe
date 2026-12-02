@@ -56,3 +56,27 @@ def test_unfinished_recording_is_closed_at_startup(tmp_path):
     with TestClient(app):
         meta = json.loads((d / "meta.json").read_text())
     assert meta["ended_at"] == "2026-12-01T14:03:30"
+
+
+def test_whole_summary_skipped_offline_is_made_later(tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    from reinvent_scribe.config import Settings
+    from reinvent_scribe.server import create_app
+    from tests.test_hq_power import _until
+    from tests.test_history_slack import LLM
+    from tests.test_server import FakeMic, FakeTranscriber, fake_transcribe_file
+    d = tmp_path / "2026-12-02" / "1202_0908_K"
+    d.mkdir(parents=True)
+    (d / "audio.wav").write_bytes(b"")
+    (d / "meta.json").write_text(json.dumps({
+        "id": "K", "title": "t", "started_at": "2026-12-02T09:08:00",
+        "ended_at": "2026-12-02T10:30:00"}))
+    (d / "transcript_hq.md").write_text("[00:00:00] hello", encoding="utf-8")
+    app = create_app(settings=Settings(data_dir=tmp_path), mic_factory=FakeMic,
+                     transcriber_factory=FakeTranscriber,
+                     transcribe_file_fn=fake_transcribe_file, llm=LLM("全体の要約"),
+                     model_name="x", streamer_factory=None)
+    with TestClient(app):
+        assert _until(lambda: (d / "summary.md").exists())
+    assert "全体の要約" in (d / "summary.md").read_text(encoding="utf-8")
