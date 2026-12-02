@@ -125,7 +125,9 @@ function connectWS() {
       return;
     }
     if (state.viewing && ["segment", "partial", "jp", "jp_failed", "summary"].includes(msg.type)) return;
-    if (msg.type.startsWith("jp") && msg.dirname !== state.current?.dirname) return;
+    if ((msg.type.startsWith("jp") || ["segment", "partial", "stt_skip"].includes(msg.type))
+        && msg.dirname && msg.dirname !== state.current?.dirname) return;
+    if (msg.type === "stt_skip") addSummaryNote("字幕の処理が追いつかないため、一部の字幕を飛ばしました(高精度版には全部入ります)");
     if (msg.type === "jp_failed") { const p = pendingJp(msg.ts); if (p) p.textContent = "訳せませんでした(英語は保存済み)"; }
     if (msg.type === "segment") { clearPartial(); addCaption(msg.ts, msg.text, msg.translating); }
     if (msg.type === "partial") showPartial(msg.text);
