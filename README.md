@@ -1,11 +1,29 @@
 # reinvent-scribe
 
+[![test](https://github.com/Haradasn/reinvent-scribe/actions/workflows/test.yml/badge.svg)](https://github.com/Haradasn/reinvent-scribe/actions/workflows/test.yml)
+
 re:Invent などの英語セッションをローカルで録音しながらリアルタイムで文字起こしし、
 準リアルタイムの日本語要約、文字起こしチャット、出張日報(Slack 貼り付け用)までを1つで扱うローカル Web アプリ。
 
 - 文字起こしはローカル (faster-whisper) で行うので、会場の Wi-Fi が使えなくても録音と字幕は動く
 - 停止後にバックグラウンドで高精度モデルによる再文字起こし (`transcript_hq.md`)
 - 要約/チャット/日報は OpenAI 互換の LLM API(安いモデルを自由に選択、未設定でも機能を減らして動く)
+
+![左に予定、中央に英語字幕と日本語訳、右に日本語の要約が並ぶ画面](docs/images/screen.png)
+
+（画面の内容は架空のセッションです）
+
+作った背景は[Qiitaの記事](https://qiita.com/Haradasn/items/20b280f88a5f2a0b480a)に書いています。
+
+## 設計で優先したこと
+
+会場の Wi-Fi は当てにできない前提で、「確実に録れて、確実に残る」ことを最優先にしました。
+
+- **ネットがなくても動く**: 録音と英語字幕は PC の中だけで処理し、翻訳や要約はつながった時だけ足します
+- **途中で落ちても残る**: 音声は録りながら保存し、次の起動時に続きの処理をやり直します
+- **録音を邪魔しない**: 重い高精度の文字起こしは停止後に、電源につないでいる時だけ動かします
+
+技術: Python / FastAPI / faster-whisper / OpenAI 互換の LLM API / AssemblyAI(任意)/ Chrome 拡張
 
 ## はじめかた
 
@@ -135,3 +153,7 @@ pytest
 ```
 
 > 非公式の個人ツールです。AWS とは関係ありません。予定の取り込みや録音・撮影は、イベントの規約を確認して自己責任で使ってください。
+
+## ライセンス
+
+[MIT](LICENSE)
